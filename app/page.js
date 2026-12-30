@@ -808,7 +808,7 @@ export default function TradingDashboard() {
 
             {loadingAi && aiSignals.length === 0 ? (
               <div className="py-16 text-center text-sm text-slate-400">
-                Memuat sinyal AI & analisis berita dari Neon PostgreSQL...
+                Memuat sinyal AI & analisis berita
               </div>
             ) : aiSignals.length === 0 ? (
               <div className="py-16 text-center bg-slate-900/40 border border-slate-800 rounded-2xl">
