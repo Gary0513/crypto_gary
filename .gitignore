@@ -1,0 +1,25 @@
+# Dependencies
+/node_modules
+/.pnp
+.pnp.js
+
+# Testing & Build
+/coverage
+/.next/
+/out/
+/build
+
+# Environment Variables (Rahasia API Key & Database)
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# Python & Logs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+npm-debug.log*
+.DS_Store

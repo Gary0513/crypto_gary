@@ -1,0 +1,8 @@
+feedparser
+ccxt
+requests
+google-genai
+pydantic
+python-dotenv
+psycopg2-binary
+pandas
