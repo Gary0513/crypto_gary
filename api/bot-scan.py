@@ -384,53 +384,24 @@ from http.server import BaseHTTPRequestHandler
 
 class handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        log = []
         try:
-            log.append(f"1. DB URL terbaca: {'YA' if DATABASE_URL else 'KOSONG'}")
-            log.append(f"2. Gemini Key terbaca: {'YA (' + GEMINI_API_KEY[:6] + '...)' if GEMINI_API_KEY else 'KOSONG'}")
-
             exchange_spot.load_markets()
             exchange_futures.load_markets()
-            log.append("3. Koneksi Bybit Spot & Futures: OK")
 
-            # Tes panggil AI langsung
-            hasil_ai = tanya_ai_multi_sumber("Koin: BTC/USDT\nSinyal: LONG\nBerita: Bitcoin mengalami lonjakan volume beli.")
-            log.append(f"4. Gemini AI merespons: OK (Skor: {hasil_ai.skor_sentimen})")
+            # Pindai 6 koin paling likuid & 5 sumber berita global secara real-time
+            daftar_koin = ambil_semua_koin_likuid()[:6]
+            with ThreadPoolExecutor(max_workers=6) as executor:
+                for sym in daftar_koin:
+                    executor.submit(evaluasi_teknikal_satu_koin, sym, False)
 
-            # Tes simpan langsung ke Neon
-            simpan_sinyal_ke_neon({
-                'simbol': 'BTC/USDT',
-                'jalur': 'GRAFIK',
-                'rekomendasi': 'LONG',
-                'entry': 48750.0,
-                'tp': 49100.0,
-                'sl': 48500.0,
-                'rsi': 55.2,
-                'adx': 26.4,
-                'spread': 0.01,
-                'funding': '0.0100% (Normal)',
-                'fng': '65/100 (Greed)',
-                'skor': hasil_ai.skor_sentimen,
-                'judul': hasil_ai.judul_berita,
-                'efek': hasil_ai.efek_pasar,
-                'sumber': 'Bybit & AI Market Scanner'
-            })
-            log.append("5. Simpan ke Neon PostgreSQL: SELESAI")
+            jalankan_mesin_berita_global(paksa_test=False)
 
             self.send_response(200)
             self.send_header('Content-type', 'text/plain; charset=utf-8')
             self.end_headers()
-            self.wfile.write("\n".join(log).encode('utf-8'))
+            self.wfile.write("Scan AI Scalping 5m Sukses!".encode('utf-8'))
         except Exception as e:
-            log.append(f"GAGAL DI LANGKAH INI: {str(e)}")
             self.send_response(500)
             self.send_header('Content-type', 'text/plain; charset=utf-8')
             self.end_headers()
-            self.wfile.write("\n".join(log).encode('utf-8'))
-if __name__ == "__main__":
-    print("Menjalankan tes lokal ke Neon...")
-    exchange_spot.load_markets()
-    exchange_futures.load_markets()
-    evaluasi_teknikal_satu_koin("BTC/USDT", paksa_test=True)
-    jalankan_mesin_berita_global(paksa_test=True)
-    print("Selesai! Cek http://localhost:3000")
+            self.wfile.write(f"Error: {str(e)}".encode('utf-8'))
