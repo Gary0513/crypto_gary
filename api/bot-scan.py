@@ -390,13 +390,14 @@ class handler(BaseHTTPRequestHandler):
             exchange_spot.load_markets()
             exchange_futures.load_markets()
 
-            # Pindai 6 koin teratas agar cepat (<5 detik, bebas timeout Vercel)
+            # Tes 1 kartu analisis grafik + berita BTC/USDT & 1 kartu berita pasar terkini
+            evaluasi_teknikal_satu_koin("BTC/USDT", paksa_test=True)
+            jalankan_mesin_berita_global(paksa_test=True)
+
             daftar_koin = ambil_semua_koin_likuid()[:6]
             with ThreadPoolExecutor(max_workers=6) as executor:
                 for sym in daftar_koin:
                     executor.submit(evaluasi_teknikal_satu_koin, sym, False)
-
-            jalankan_mesin_berita_global(paksa_test=False)
 
             self.send_response(200)
             self.send_header('Content-type', 'text/plain')

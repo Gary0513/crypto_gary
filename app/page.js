@@ -15,7 +15,9 @@ import {
   Activity,
   Clock,
   Zap,
-  Newspaper
+  Newspaper,
+  Heart,
+  QrCode
 } from 'lucide-react';
 
 
@@ -63,6 +65,7 @@ export default function TradingDashboard() {
   const [submittingEntry, setSubmittingEntry] = useState(false);
 
   const [closeModal, setCloseModal] = useState(null);
+  const [qrisModal, setQrisModal] = useState(false);
   const [hargaKeluar, setHargaKeluar] = useState('');
   const [submittingClose, setSubmittingClose] = useState(false);
 
@@ -332,6 +335,13 @@ export default function TradingDashboard() {
           >
             <Zap className="w-4 h-4 text-purple-400" />
             <span>AI Scalping 5m</span>
+          </button>
+                    <button
+            onClick={() => setQrisModal(true)}
+            className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-xs sm:text-sm font-medium transition-all flex items-center gap-1.5"
+          >
+            <Heart className="w-4 h-4 text-rose-400 fill-rose-400" />
+            <span className="hidden md:inline">Donasi QRIS</span>
           </button>
 
           </nav>
@@ -803,9 +813,17 @@ export default function TradingDashboard() {
             ) : aiSignals.length === 0 ? (
               <div className="py-16 text-center bg-slate-900/40 border border-slate-800 rounded-2xl">
                 <p className="text-sm text-slate-300">Belum ada sinyal AI masuk.</p>
-                <p className="text-xs text-slate-500 mt-1">
-                  Jalankan <code className="text-purple-400">python bot_trading.py</code> di terminal VS Code untuk mulai memindai.
+                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-medium mb-3">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+                  <span>Radar AI Aktif — Memantau Pasar 24/7</span>
+                </div>
+                <p className="text-slate-200 font-semibold text-sm">
+                  Menunggu Momentum Setup Valid (Timeframe 5m & 15m)
                 </p>
+                <p className="text-xs text-slate-400 mt-1.5 max-w-md mx-auto leading-relaxed">
+                  Sistem otomatis menyaring volume transaksi, tren EMA100, serta sentimen berita global setiap 5 menit. Kartu eksekusi akan muncul saat peluang memenuhi syarat.
+                </p>
+
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -1076,6 +1094,37 @@ export default function TradingDashboard() {
           </div>
         </div>
       )}
+
+       {/* ==================== MODAL DONASI QRIS ==================== */}
+    {qrisModal && (
+      <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-6 shadow-2xl text-center">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="font-bold text-base flex items-center gap-2 text-white">
+              <QrCode className="w-5 h-5 text-emerald-400" />
+              <span>Dukung Pengembangan Web</span>
+            </h3>
+            <button onClick={() => setQrisModal(false)} className="text-slate-400 hover:text-white">
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <p className="text-xs text-slate-400 mb-4">
+            Scan QRIS di bawah untuk mendukung biaya server & API AI:
+          </p>
+          <div className="bg-white p-3 rounded-xl inline-block mx-auto mb-4 shadow-lg">
+            <img src="/qris.png" alt="QRIS Donasi" className="w-60 h-60 object-contain mx-auto" />
+          </div>
+          <button
+            onClick={() => setQrisModal(false)}
+            className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold transition-all"
+          >
+            Tutup
+          </button>
+        </div>
+      </div>
+    )}
+
     </div>
   );
 }
+
