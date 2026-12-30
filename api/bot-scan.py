@@ -380,18 +380,30 @@ def loop_mesin_berita():
         jalankan_mesin_berita_global(paksa_test=False)
         time.sleep(120)
 
-if __name__ == "__main__":
-    print("Memuat pasar Spot & Futures Bybit...", flush=True)
-    exchange_spot.load_markets()
-    exchange_futures.load_markets()
+from http.server import BaseHTTPRequestHandler
 
-    print("=== MENJALANKAN PEMINDAIAN AI SCALPING 5M ===", flush=True)
-    daftar_koin = ambil_semua_koin_likuid()
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        for sym in daftar_koin[:40]:
-            executor.submit(evaluasi_teknikal_satu_koin, sym, False)
+class handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        try:
+            exchange_spot.load_markets()
+            exchange_futures.load_markets()
 
-    jalankan_mesin_berita_global(paksa_test=False)
-    print("=== PEMINDAIAN SELESAI ===", flush=True)
+            daftar_koin = ambil_semua_koin_likuid()
+            with ThreadPoolExecutor(max_workers=10) as executor:
+                for sym in daftar_koin[:15]:
+                    executor.submit(evaluasi_teknikal_satu_koin, sym, False)
+
+            jalankan_mesin_berita_global(paksa_test=False)
+
+            self.send_response(200)
+            self.send_header('Content-type', 'text/plain')
+            self.end_headers()
+            self.wfile.write("Scan AI Scalping 5m Sukses!".encode('utf-8'))
+        except Exception as e:
+            self.send_response(500)
+            self.send_header('Content-type', 'text/plain')
+            self.end_headers()
+            self.wfile.write(f"Error: {str(e)}".encode('utf-8'))
+
 
 
