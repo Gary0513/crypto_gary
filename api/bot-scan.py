@@ -190,7 +190,7 @@ def tanya_ai_multi_sumber(konteks_teks):
     3. Jelaskan efek pasar dalam 2-3 kalimat secara objektif.
     """
     response = ai_client.models.generate_content(
-        model='gemini-2.5-flash',
+        model='gemini-3.5-flash-lite',
         contents=konteks_teks,
         config=types.GenerateContentConfig(
             system_instruction=system_prompt,
@@ -380,7 +380,7 @@ def loop_mesin_berita():
         jalankan_mesin_berita_global(paksa_test=False)
         time.sleep(120)
 
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler  
 
 class handler(BaseHTTPRequestHandler):
     def do_GET(self):
