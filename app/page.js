@@ -608,7 +608,7 @@ export default function TradingDashboard() {
               <div>
                 <h2 className="text-lg font-bold">Jurnal & Riwayat Trading</h2>
                 <p className="text-xs text-slate-400">
-                  Tersimpan langsung di database Neon PostgreSQL Anda
+                  Riwayat
                 </p>
               </div>
               <button
