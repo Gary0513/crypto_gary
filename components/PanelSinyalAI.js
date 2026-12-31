@@ -1,4 +1,4 @@
-    'use client';
+'use client';
     import { useEffect, useState } from 'react';
 
     export default function PanelSinyalAI() {
@@ -122,7 +122,16 @@
                     </div>
 
                     <div className="mt-3 pt-2 border-t border-gray-900 flex justify-between items-center text-[11px] text-gray-500">
-                    <span>{new Date(item.dibuat_pada).toLocaleTimeString('id-ID')}</span>
+                    <span>
+                        {new Date(item.dibuat_pada).toLocaleString('id-ID', {
+                            day: '2-digit',
+                            month: 'short',
+                            year: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            timeZone: 'Asia/Jakarta',
+                        })}
+                    </span>
                     <span className="truncate max-w-[150px]">{item.sumber_acuan}</span>
                     </div>
                 </div>
