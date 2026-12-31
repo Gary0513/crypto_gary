@@ -38,6 +38,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "60"))  # jumlah koin teratas yang dipindai per run
 RETENSI_JAM = int(os.getenv("RETENSI_JAM", "168"))  # sinyal lebih tua dari ini dihapus
+MAX_AI_BERITA_PER_RUN = int(os.getenv("MAX_AI_BERITA_PER_RUN", "5"))  # batas panggilan Gemini per run (free tier 15/menit)
 
 MIN_VOLUME_24J_USDT = 15_000_000
 BATAS_SPREAD_PERSEN = 0.04
@@ -73,7 +74,6 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 _lock = threading.Lock()
 cache_berita_global = {'waktu': 0.0, 'data': []}
 cache_ai_koin = {}
-berita_sudah_diproses = set()
 
 
 class AnalisisBeritaAI(BaseModel):
@@ -122,9 +122,9 @@ def simpan_sinyal(data):
                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
             (
                 data['simbol'], data['jalur'], data['rekomendasi'],
-                data['entry'], data['tp'], data['sl'],
-                data['rsi'], data['adx'], data['spread'],
-                data['funding'], data['fng'], int(data['skor']),
+                float(data['entry']), float(data['tp']), float(data['sl']),
+                float(data['rsi']), float(data['adx']), float(data['spread']),
+                str(data['funding']), str(data['fng']), int(data['skor']),
                 data['judul'], data['efek'], data['sumber'],
             ),
         )
@@ -150,6 +150,10 @@ def bersihkan_sinyal_lama():
             (RETENSI_JAM,),
         )
         dihapus = cur.rowcount
+        cur.execute(
+            "DELETE FROM berita_diproses WHERE dibuat_pada < NOW() - make_interval(hours => %s)",
+            (RETENSI_JAM,),
+        )
         conn.commit()
         if dihapus:
             log.info("Bersihkan %d sinyal lebih tua dari %d jam", dihapus, RETENSI_JAM)
@@ -157,6 +161,52 @@ def bersihkan_sinyal_lama():
     except Exception as e:
         log.error("Gagal membersihkan sinyal lama: %s", e)
         return 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def pastikan_tabel_berita():
+    conn = None
+    try:
+        conn = psycopg2.connect(DATABASE_URL)
+        cur = conn.cursor()
+        cur.execute("""CREATE TABLE IF NOT EXISTS berita_diproses (
+                           id TEXT PRIMARY KEY,
+                           dibuat_pada TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+        conn.commit()
+    except Exception as e:
+        log.error("Gagal membuat tabel berita_diproses: %s", e)
+    finally:
+        if conn:
+            conn.close()
+
+
+def berita_sudah_diproses(id_berita):
+    """Persisten lewat database. Variabel memori tidak cukup karena Vercel membuat proses baru tiap request."""
+    conn = None
+    try:
+        conn = psycopg2.connect(DATABASE_URL)
+        cur = conn.cursor()
+        cur.execute("SELECT 1 FROM berita_diproses WHERE id = %s LIMIT 1", (id_berita,))
+        return cur.fetchone() is not None
+    except Exception as e:
+        log.error("Cek berita gagal: %s", e)
+        return True  # gagal cek -> lewati, jangan panggil AI berulang
+    finally:
+        if conn:
+            conn.close()
+
+
+def tandai_berita_diproses(id_berita):
+    conn = None
+    try:
+        conn = psycopg2.connect(DATABASE_URL)
+        cur = conn.cursor()
+        cur.execute("INSERT INTO berita_diproses (id) VALUES (%s) ON CONFLICT (id) DO NOTHING", (id_berita,))
+        conn.commit()
+    except Exception as e:
+        log.error("Gagal menandai berita: %s", e)
     finally:
         if conn:
             conn.close()
@@ -363,7 +413,7 @@ def bangun_sinyal(symbol, jalur, arah, entry, tp, sl, teknikal, spread, funding,
     return {
         'simbol': symbol, 'jalur': jalur, 'rekomendasi': arah,
         'entry': entry, 'tp': tp, 'sl': sl,
-        'rsi': teknikal['RSI_14'], 'adx': teknikal['ADX_14'], 'spread': spread,
+        'rsi': float(teknikal['RSI_14']), 'adx': float(teknikal['ADX_14']), 'spread': float(spread),
         'funding': funding, 'fng': fng, 'skor': skor,
         'judul': judul, 'efek': efek, 'sumber': sumber,
     }
@@ -436,15 +486,24 @@ def proses_berita_global():
     if not berita:
         log.warning("Tidak ada berita dari RSS, mesin berita dilewati")
         return 0
-    log.info("Berita baru terkumpul: %d", len(berita))
+    pastikan_tabel_berita()
+
+    # Hanya berita yang menyebut koin dari daftar, dan belum pernah diproses.
+    kandidat = [b for b in berita
+                if any(berita_untuk_koin([b], k) for k in NAMA_KOIN)
+                and not berita_sudah_diproses(b['id'])]
+    log.info("Berita baru terkumpul: %d, relevan & belum diproses: %d", len(berita), len(kandidat))
+    if not kandidat:
+        return 0
+
     fng = ambil_fear_and_greed()
     jumlah = 0
+    ai_dipakai = 0
 
-    for item in berita:
-        with _lock:
-            if item['id'] in berita_sudah_diproses:
-                continue
-            berita_sudah_diproses.add(item['id'])
+    for item in kandidat[:MAX_AI_BERITA_PER_RUN]:
+        # Tandai sebelum AI dipanggil: kalau Gemini gagal, berita tidak dicoba ulang terus-menerus.
+        tandai_berita_diproses(item['id'])
+        ai_dipakai += 1
 
         konteks = (f"Media: {item['sumber']}\nJudul: {item['judul']}\n"
                    f"Link: {item['link']}\nFear & Greed: {fng}")
