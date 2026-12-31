@@ -26,11 +26,11 @@ SL_MULTIPLIER_ATR   = 1.2
 TP_MULTIPLIER_ATR   = 2.0
 
 SUMBER_RSS_BERITA = {
-    "CoinDesk": "https://coindesk.com",
-    "Cointelegraph": "https://cointelegraph.com",
-    "Decrypt": "https://decrypt.co",
-    "The Block": "https://theblock.co",
-    "CryptoPanic": "https://cryptopanic.com"
+    "CoinDesk": "https://www.coindesk.com/arc/outboundfeeds/rss/",
+    "Cointelegraph": "https://cointelegraph.com/rss",
+    "Decrypt": "https://decrypt.co/feed",
+    "The Block": "https://www.theblock.co/rss.xml",
+    "CryptoPanic": "https://cryptopanic.com/news/rss/"
 }
 
 
@@ -107,6 +107,8 @@ def kumpulkan_semua_berita_global():
     for nama_media, url_rss in SUMBER_RSS_BERITA.items():
         try:
             feed = feedparser.parse(url_rss)
+            if not feed.entries:
+                print(f"[RSS] {nama_media}: 0 entri (cek URL feed / bozo={feed.get('bozo')})")
             for entry in feed.entries[:4]:
                 id_unik = entry.get('link', entry.get('title', ''))
                 kumpulan_berita.append({
@@ -116,8 +118,8 @@ def kumpulkan_semua_berita_global():
                     'link': entry.get('link', ''),
                     'meta_koin': []
                 })
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[RSS Error] {nama_media}: {e}")
     return kumpulan_berita
 
 def cek_spread_dan_likuiditas(symbol):
@@ -288,8 +290,7 @@ def evaluasi_teknikal_satu_koin(symbol, paksa_test=False):
                 'sumber': hasil_ai.sumber_acuan
             })
     except Exception as e:
-        if paksa_test:
-            print(f"[Error Mesin 1] {e}")
+        print(f"[Error Mesin 1] {symbol}: {e}")
 
 def loop_mesin_grafik():
     while True:
@@ -405,3 +406,17 @@ class handler(BaseHTTPRequestHandler):
             self.send_header('Content-type', 'text/plain; charset=utf-8')
             self.end_headers()
             self.wfile.write(f"Error: {str(e)}".encode('utf-8'))
+
+
+if __name__ == "__main__":
+    # Dipanggil oleh GitHub Actions setiap 5 menit: satu kali scan, lalu selesai.
+    print(f"[{time.strftime('%H:%M:%S')}] Mulai scan AI Scalping 5m")
+    exchange_spot.load_markets()
+    exchange_futures.load_markets()
+    daftar_koin = ambil_semua_koin_likuid()
+    print(f"Memindai {len(daftar_koin)} koin likuid")
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        for sym in daftar_koin:
+            executor.submit(evaluasi_teknikal_satu_koin, sym, False)
+    jalankan_mesin_berita_global(paksa_test=False)
+    print(f"[{time.strftime('%H:%M:%S')}] Scan selesai")
