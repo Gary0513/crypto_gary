@@ -41,7 +41,7 @@ export default function TradingDashboard() {
   const fetchAiSignals = async () => {
     setLoadingAi(true);
     try {
-      const res = await fetch('/api/sinyal-ai');
+      const res = await fetch(`/api/sinyal-ai?t=${Date.now()}`, { cache: 'no-store' });
       const json = await res.json();
       if (json.status === 'success') {
         setAiSignals(json.data || []);
@@ -905,10 +905,14 @@ export default function TradingDashboard() {
 
                       <div className="mt-4 pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2">
                         <span className="text-[11px] text-slate-500">
-                          {new Date(item.dibuat_pada).toLocaleTimeString('id-ID', {
+                          {new Date(item.dibuat_pada).toLocaleString('id-ID', {
+                            day: '2-digit',
+                            month: 'short',
+                            year: 'numeric',
                             hour: '2-digit',
-                            minute: '2-digit'
-                          })}
+                            minute: '2-digit',
+                            timeZone: 'Asia/Jakarta'
+                          })} WIB
                         </span>
                         <button
                           onClick={() => {
@@ -1127,4 +1131,3 @@ export default function TradingDashboard() {
     </div>
   );
 }
-

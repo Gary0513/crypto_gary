@@ -37,6 +37,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "60"))  # jumlah koin teratas yang dipindai per run
+RETENSI_JAM = int(os.getenv("RETENSI_JAM", "168"))  # sinyal lebih tua dari ini dihapus
 
 MIN_VOLUME_24J_USDT = 15_000_000
 BATAS_SPREAD_PERSEN = 0.04
@@ -133,6 +134,29 @@ def simpan_sinyal(data):
     except Exception as e:
         log.error("Gagal simpan sinyal %s: %s", data.get('simbol'), e)
         return False
+    finally:
+        if conn:
+            conn.close()
+
+
+def bersihkan_sinyal_lama():
+    """Hapus sinyal yang lebih tua dari RETENSI_JAM. Jurnal (jurnal_trading) tidak disentuh."""
+    conn = None
+    try:
+        conn = psycopg2.connect(DATABASE_URL)
+        cur = conn.cursor()
+        cur.execute(
+            "DELETE FROM sinyal_ai_scalping WHERE dibuat_pada < NOW() - make_interval(hours => %s)",
+            (RETENSI_JAM,),
+        )
+        dihapus = cur.rowcount
+        conn.commit()
+        if dihapus:
+            log.info("Bersihkan %d sinyal lebih tua dari %d jam", dihapus, RETENSI_JAM)
+        return dihapus
+    except Exception as e:
+        log.error("Gagal membersihkan sinyal lama: %s", e)
+        return 0
     finally:
         if conn:
             conn.close()
@@ -471,6 +495,7 @@ def proses_berita_global():
 
 # ---------- Entry point ----------
 def jalankan_scan(limit=SCAN_LIMIT):
+    bersihkan_sinyal_lama()
     exchange_spot.load_markets()
     exchange_futures.load_markets()
     grafik = scan_grafik(limit)
