@@ -1,46 +1,79 @@
+"""
+AI Scalping 5m - scanner.
+
+Dijalankan dua cara:
+  1. GitHub Actions (python api/bot-scan.py): satu kali scan lalu selesai.
+  2. Vercel (handler GET): scan ringan untuk top koin, dipanggil dari endpoint.
+
+Mesin:
+  - Grafik : EMA100 15m (tren) + EMA9/VWAP/RSI/ADX/volume di 5m.
+  - Berita : RSS global -> Gemini -> sinyal arah koin terdampak.
+"""
 import os
+import re
 import time
+import math
+import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler
+
 import requests
 import feedparser
 import ccxt
 import psycopg2
 import pandas as pd
 from dotenv import load_dotenv
-from concurrent.futures import ThreadPoolExecutor
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
 load_dotenv('.env.local')
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("bot-scan")
 
+# ---------- Konfigurasi ----------
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-DATABASE_URL   = os.getenv("DATABASE_URL")
-
-MODE_TEST = False  # Ubah ke False setelah tes pertama masuk ke tabel Neon
+DATABASE_URL = os.getenv("DATABASE_URL")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "60"))  # jumlah koin teratas yang dipindai per run
 
 MIN_VOLUME_24J_USDT = 15_000_000
 BATAS_SPREAD_PERSEN = 0.04
-DURASI_CACHE_DETIK  = 900
-SL_MULTIPLIER_ATR   = 1.2
-TP_MULTIPLIER_ATR   = 2.0
+DURASI_CACHE_BERITA_DETIK = 300     # cache RSS global
+DURASI_CACHE_AI_DETIK = 900         # cache hasil AI per koin
+COOLDOWN_MENIT = 30                 # per simbol + jalur, dicek lewat database
+SL_MULTIPLIER_ATR = 1.2
+TP_MULTIPLIER_ATR = 2.0
+FEE_ROUNDTRIP_PERSEN = 0.20         # taker 0.1% x 2 sisi (tier dasar Bybit). Sesuaikan dengan akunmu.
+MIN_TP_NETTO_PERSEN = 0.10          # jarak TP setelah dikurangi fee harus minimal segini
+HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (crypto-screener-bot)"}
 
 SUMBER_RSS_BERITA = {
     "CoinDesk": "https://www.coindesk.com/arc/outboundfeeds/rss/",
     "Cointelegraph": "https://cointelegraph.com/rss",
     "Decrypt": "https://decrypt.co/feed",
     "The Block": "https://www.theblock.co/rss.xml",
-    "CryptoPanic": "https://cryptopanic.com/news/rss/"
+    "CryptoPanic": "https://cryptopanic.com/news/rss/",
 }
 
+NAMA_KOIN = {  # untuk mencocokkan judul berita yang memakai nama lengkap
+    "BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana", "XRP": "xrp",
+    "DOGE": "dogecoin", "BNB": "bnb", "ADA": "cardano", "AVAX": "avalanche",
+    "LINK": "chainlink", "NEAR": "near", "HYPE": "hyperliquid", "SUI": "sui",
+}
+DIABAIKAN = {'USDC/USDT', 'FDUSD/USDT', 'TUSD/USDT', 'USDP/USDT', 'DAI/USDT', 'EUR/USDT'}
 
+# ---------- Klien ----------
 exchange_spot = ccxt.bybit({'enableRateLimit': True, 'options': {'defaultType': 'spot'}})
 exchange_futures = ccxt.bybit({'enableRateLimit': True, 'options': {'defaultType': 'linear'}})
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
+ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-cache_berita_koin = {}
+_lock = threading.Lock()
+cache_berita_global = {'waktu': 0.0, 'data': []}
+cache_ai_koin = {}
 berita_sudah_diproses = set()
-riwayat_sinyal_terkirim = {}
+
 
 class AnalisisBeritaAI(BaseModel):
     koin_terdampak: list[str] = Field(description="Ticker koin terdampak (contoh: ['BTC', 'SOL']). Tanpa USDT.")
@@ -50,120 +83,119 @@ class AnalisisBeritaAI(BaseModel):
     sumber_acuan: str = Field(description="Nama media sumber dan link aslinya.")
     bahaya_lonjakan: bool = Field(description="True jika ada berita besar pemicu lonjakan liar.")
 
-def simpan_sinyal_ke_neon(data):
+
+# ---------- Database ----------
+def cek_cooldown_db(simbol, jalur):
+    """True kalau simbol+jalur sudah tersimpan dalam COOLDOWN_MENIT terakhir.
+    Dicek lewat database supaya Vercel dan GitHub Actions ikut terbaca."""
+    conn = None
     try:
         conn = psycopg2.connect(DATABASE_URL)
         cur = conn.cursor()
-        query = """
-            INSERT INTO sinyal_ai_scalping (
-                simbol, jalur, rekomendasi, harga_entry, take_profit, stop_loss,
-                rsi, adx, spread_persen, funding_rate, fear_greed,
-                skor_berita, judul_berita, efek_pasar, sumber_acuan
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """
-        cur.execute(query, (
-            data['simbol'], data['jalur'], data['rekomendasi'],
-            float(data['entry']), float(data['tp']), float(data['sl']),
-            float(data['rsi']), float(data['adx']), float(data['spread']),
-            data['funding'], data['fng'], int(data['skor']),
-            data['judul'], data['efek'], data['sumber']
-        ))
-        conn.commit()
-        cur.close()
-        conn.close()
-        print(f"[NEON DB SUKSES] Sinyal {data['simbol']} ({data['rekomendasi']} - {data['jalur']}) tersimpan!")
+        cur.execute(
+            """SELECT 1 FROM sinyal_ai_scalping
+               WHERE simbol = %s AND jalur = %s
+                 AND dibuat_pada > NOW() - make_interval(mins => %s)
+               LIMIT 1""",
+            (simbol, jalur, COOLDOWN_MENIT),
+        )
+        return cur.fetchone() is not None
     except Exception as e:
-        print(f"[Error Neon DB] Gagal menyimpan: {e}")
+        log.error("Cek cooldown gagal untuk %s: %s", simbol, e)
+        return True  # gagal cek -> lewati, jangan spam sinyal
+    finally:
+        if conn:
+            conn.close()
 
-def cek_cooldown_sinyal(symbol, jalur):
-    kunci = f"{symbol}_{jalur}"
-    sekarang = time.time()
-    if kunci in riwayat_sinyal_terkirim and (sekarang - riwayat_sinyal_terkirim[kunci] < 1800):
+
+def simpan_sinyal(data):
+    conn = None
+    try:
+        conn = psycopg2.connect(DATABASE_URL)
+        cur = conn.cursor()
+        cur.execute(
+            """INSERT INTO sinyal_ai_scalping (
+                   simbol, jalur, rekomendasi, harga_entry, take_profit, stop_loss,
+                   rsi, adx, spread_persen, funding_rate, fear_greed,
+                   skor_berita, judul_berita, efek_pasar, sumber_acuan
+               ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (
+                data['simbol'], data['jalur'], data['rekomendasi'],
+                data['entry'], data['tp'], data['sl'],
+                data['rsi'], data['adx'], data['spread'],
+                data['funding'], data['fng'], int(data['skor']),
+                data['judul'], data['efek'], data['sumber'],
+            ),
+        )
+        conn.commit()
+        log.info("SIMPAN %s %s %s entry=%.6f", data['simbol'], data['jalur'], data['rekomendasi'], data['entry'])
+        return True
+    except Exception as e:
+        log.error("Gagal simpan sinyal %s: %s", data.get('simbol'), e)
         return False
-    riwayat_sinyal_terkirim[kunci] = sekarang
-    return True
+    finally:
+        if conn:
+            conn.close()
 
+
+# ---------- Data pasar ----------
 def ambil_fear_and_greed():
     try:
-        url_fng = "https://alternative.me" + "/fng/?limit=1"
-        res = requests.get(url_fng, timeout=5).json()
-        data = res['data'][0]
-        return f"{data['value']}/100 ({data['value_classification']})"
-    except Exception:
+        r = requests.get("https://api.alternative.me/fng/?limit=1", timeout=5, headers=HTTP_HEADERS)
+        r.raise_for_status()
+        d = r.json()['data'][0]
+        return f"{d['value']}/100 ({d['value_classification']})"
+    except Exception as e:
+        log.warning("Fear & Greed gagal: %s", e)
         return "N/A"
 
 
 def ambil_funding_rate(symbol):
+    """symbol spot 'BTC/USDT' -> kontrak perpetual 'BTC/USDT:USDT'."""
     try:
-        funding = exchange_futures.fetch_funding_rate(symbol)
-        rate = (funding.get('fundingRate', 0) or 0) * 100
+        f = exchange_futures.fetch_funding_rate(f"{symbol}:USDT")
+        rate = (f.get('fundingRate') or 0) * 100
         status = "Over-Long" if rate > 0.03 else ("Over-Short" if rate < -0.02 else "Normal")
         return f"{rate:.4f}% ({status})"
-    except Exception:
+    except Exception as e:
+        log.warning("Funding %s gagal: %s", symbol, e)
         return "N/A"
 
-def kumpulkan_semua_berita_global():
-    kumpulan_berita = []
-    for nama_media, url_rss in SUMBER_RSS_BERITA.items():
-        try:
-            feed = feedparser.parse(url_rss)
-            if not feed.entries:
-                print(f"[RSS] {nama_media}: 0 entri (cek URL feed / bozo={feed.get('bozo')})")
-            for entry in feed.entries[:4]:
-                id_unik = entry.get('link', entry.get('title', ''))
-                kumpulan_berita.append({
-                    'id': id_unik,
-                    'sumber': nama_media,
-                    'judul': entry.get('title', ''),
-                    'link': entry.get('link', ''),
-                    'meta_koin': []
-                })
-        except Exception as e:
-            print(f"[RSS Error] {nama_media}: {e}")
-    return kumpulan_berita
 
 def cek_spread_dan_likuiditas(symbol):
     ticker = exchange_spot.fetch_ticker(symbol)
     vol_24j = ticker.get('quoteVolume', 0) or 0
     if vol_24j < MIN_VOLUME_24J_USDT:
-        return False, 0
-
+        return False, 0.0
     ob = exchange_spot.fetch_order_book(symbol, limit=5)
     if not ob['bids'] or not ob['asks']:
-        return False, 0
-
+        return False, 0.0
     bid, ask = ob['bids'][0][0], ob['asks'][0][0]
     spread = ((ask - bid) / ask) * 100
-    if spread > BATAS_SPREAD_PERSEN:
-        return False, spread
-    return True, spread
+    return spread <= BATAS_SPREAD_PERSEN, spread
+
 
 def hitung_indikator(symbol, timeframe, ema_len=100, limit=150):
     ohlcv = exchange_spot.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
     df = pd.DataFrame(ohlcv, columns=['ts', 'open', 'high', 'low', 'close', 'volume'])
 
-    # EMA & Volume MA
     df['EMA_TREN'] = df['close'].ewm(span=ema_len, adjust=False).mean()
     df['EMA_9'] = df['close'].ewm(span=9, adjust=False).mean()
     df['VOL_MA_20'] = df['volume'].rolling(window=20).mean()
 
-    # RSI 14
     delta = df['close'].diff()
     gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    rs = gain / loss
-    df['RSI_14'] = 100 - (100 / (1 + rs))
+    df['RSI_14'] = 100 - (100 / (1 + gain / loss))
 
-    # ATR 14
     prev_close = df['close'].shift(1)
     tr = pd.concat([
         df['high'] - df['low'],
         (df['high'] - prev_close).abs(),
-        (df['low'] - prev_close).abs()
+        (df['low'] - prev_close).abs(),
     ], axis=1).max(axis=1)
     df['ATR_14'] = tr.ewm(alpha=1/14, adjust=False).mean()
 
-    # ADX 14
     up_move = df['high'].diff()
     down_move = -df['low'].diff()
     plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
@@ -174,41 +206,19 @@ def hitung_indikator(symbol, timeframe, ema_len=100, limit=150):
     dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di)).fillna(0)
     df['ADX_14'] = dx.ewm(alpha=1/14, adjust=False).mean()
 
-    # VWAP Harian
     df['datetime'] = pd.to_datetime(df['ts'], unit='ms')
     df.set_index('datetime', inplace=True)
-    tp = (df['high'] + df['low'] + df['close']) / 3
-    df['VWAP'] = (tp * df['volume']).groupby(df.index.date).cumsum() / df['volume'].groupby(df.index.date).cumsum()
-
+    tp_tipikal = (df['high'] + df['low'] + df['close']) / 3
+    df['VWAP'] = (tp_tipikal * df['volume']).groupby(df.index.date).cumsum() / \
+                 df['volume'].groupby(df.index.date).cumsum()
     return df
 
-def tanya_ai_multi_sumber(konteks_teks):
-    system_prompt = """
-    Anda adalah analis kuantitatif kripto untuk strategi scalping 5 menit.
-    Evaluasi berita (CoinDesk, Cointelegraph, Decrypt, The Block, CryptoPanic), Funding Rate, dan Fear & Greed Index.
-    Aturan:
-    1. Ekstrak ticker koin terdampak langsung (tanpa 'USDT').
-    2. Jika tidak ada berita besar yang membahayakan, beri skor 0 dan bahaya_lonjakan = False.
-    3. Jelaskan efek pasar dalam 2-3 kalimat secara objektif.
-    """
-    response = ai_client.models.generate_content(
-        model='gemini-3.5-flash-lite',
-        contents=konteks_teks,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            response_mime_type="application/json",
-            response_schema=AnalisisBeritaAI,
-            temperature=0.1,
-        ),
-    )
-    return AnalisisBeritaAI.model_validate_json(response.text)
 
 def ambil_semua_koin_likuid():
     tickers = exchange_spot.fetch_tickers()
-    diabaikan = {'USDC/USDT', 'FDUSD/USDT', 'TUSD/USDT', 'USDP/USDT', 'DAI/USDT', 'EUR/USDT'}
     hasil = []
     for sym, data in tickers.items():
-        if not sym.endswith('/USDT') or sym in diabaikan:
+        if not sym.endswith('/USDT') or sym in DIABAIKAN:
             continue
         if any(x in sym for x in ['UP/', 'DOWN/', 'BEAR/', 'BULL/', '3L/', '3S/']):
             continue
@@ -218,205 +228,275 @@ def ambil_semua_koin_likuid():
     hasil.sort(key=lambda x: x[1], reverse=True)
     return [x[0] for x in hasil]
 
-def evaluasi_teknikal_satu_koin(symbol, paksa_test=False):
-    try:
-        layak, spread = cek_spread_dan_likuiditas(symbol)
-        if not paksa_test and not layak:
-            return
 
-        df5 = hitung_indikator(symbol, "5m", ema_len=100)
-        df15 = hitung_indikator(symbol, "15m", ema_len=100)
-        c5, c15 = df5.iloc[-2], df15.iloc[-2]
+# ---------- Level harga & filter ----------
+def hitung_level(entry, atr, arah):
+    jarak_sl = SL_MULTIPLIER_ATR * atr
+    jarak_tp = TP_MULTIPLIER_ATR * atr
+    if arah == "LONG":
+        return entry + jarak_tp, entry - jarak_sl   # (tp, sl)
+    return entry - jarak_tp, entry + jarak_sl
 
-        if not paksa_test:
-            ukuran_candle = c5['high'] - c5['low']
-            if ukuran_candle > (2.2 * c5['ATR_14']) or c5['ADX_14'] < 22:
-                return
 
-            tren_naik = c15['close'] > c15['EMA_TREN']
-            tren_turun = c15['close'] < c15['EMA_TREN']
-            vol_aktif = c5['volume'] >= (1.3 * c5['VOL_MA_20'])
+def lolos_fee(entry, tp):
+    """Jarak TP setelah dikurangi fee harus cukup. Tanpa ini sinyal bisa 'menang' di layar tapi rugi."""
+    tp_persen = abs(tp - entry) / entry * 100
+    return (tp_persen - FEE_ROUNDTRIP_PERSEN) >= MIN_TP_NETTO_PERSEN
 
-            sinyal = "NETRAL"
-            if tren_naik and vol_aktif and (c5['close'] > c5['VWAP']) and (c5['close'] > c5['EMA_9']) and (45 <= c5['RSI_14'] <= 68):
-                sinyal = "LONG"
-            elif tren_turun and vol_aktif and (c5['close'] < c5['VWAP']) and (c5['close'] < c5['EMA_9']) and (32 <= c5['RSI_14'] <= 55):
-                sinyal = "SHORT"
 
-            if sinyal == "NETRAL" or not cek_cooldown_sinyal(symbol, "GRAFIK"):
-                return
-        else:
-            sinyal = "LONG" if c5['close'] >= c5['EMA_9'] else "SHORT"
+def berita_untuk_koin(semua_berita, koin):
+    """Cocokkan ticker sebagai kata utuh (bukan substring), atau nama lengkapnya."""
+    pola = [re.compile(rf"\b{re.escape(koin)}\b", re.IGNORECASE)]
+    if koin in NAMA_KOIN:
+        pola.append(re.compile(rf"\b{re.escape(NAMA_KOIN[koin])}\b", re.IGNORECASE))
+    return [b for b in semua_berita if any(p.search(b['judul']) for p in pola)]
 
-        koin_kode = symbol.split('/')[0]
-        sekarang = time.time()
-        fng = ambil_fear_and_greed()
-        funding = ambil_funding_rate(symbol)
 
-        if koin_kode in cache_berita_koin and (sekarang - cache_berita_koin[koin_kode]['waktu'] < DURASI_CACHE_DETIK):
-            hasil_ai = cache_berita_koin[koin_kode]['data']
-        else:
-            semua_berita = kumpulkan_semua_berita_global()
-            berita_relevan = [
-                f"[{b['sumber']}] {b['judul']} ({b['link']})"
-                for b in semua_berita if koin_kode.lower() in b['judul'].lower()
-            ]
-            teks_berita = "\n".join(berita_relevan[:4]) if berita_relevan else f"Pasar tenang, tidak ada berita mendadak untuk {koin_kode}."
-            konteks = f"Koin: {symbol}\nSinyal: {sinyal}\nFear & Greed: {fng}\nFunding Rate: {funding}\nBerita:\n{teks_berita}"
-            hasil_ai = tanya_ai_multi_sumber(konteks)
-            cache_berita_koin[koin_kode] = {'waktu': sekarang, 'data': hasil_ai}
-        if not paksa_test and hasil_ai.bahaya_lonjakan:
-            return
-        if paksa_test or (sinyal == "LONG" and hasil_ai.skor_sentimen >= -2) or (sinyal == "SHORT" and hasil_ai.skor_sentimen <= 2):
-            entry = c5['close']
-            sl = entry - (SL_MULTIPLIER_ATR * c5['ATR_14']) if sinyal == "LONG" else entry + (SL_MULTIPLIER_ATR * c5['ATR_14'])
-            tp = entry + (TP_MULTIPLIER_ATR * c5['ATR_14']) if sinyal == "LONG" else entry - (TP_MULTIPLIER_ATR * c5['ATR_14'])
-
-            simpan_sinyal_ke_neon({
-                'simbol': symbol,
-                'jalur': 'GRAFIK',
-                'rekomendasi': sinyal,
-                'entry': entry,
-                'tp': tp,
-                'sl': sl,
-                'rsi': c5['RSI_14'],
-                'adx': c5['ADX_14'],
-                'spread': spread,
-                'funding': funding,
-                'fng': fng,
-                'skor': hasil_ai.skor_sentimen,
-                'judul': hasil_ai.judul_berita,
-                'efek': hasil_ai.efek_pasar,
-                'sumber': hasil_ai.sumber_acuan
-            })
-    except Exception as e:
-        print(f"[Error Mesin 1] {symbol}: {e}")
-
-def loop_mesin_grafik():
-    while True:
-        detik = time.time()
-        time.sleep(300 - (detik % 300) + 3)
-        daftar_koin = ambil_semua_koin_likuid()
-        print(f"[{time.strftime('%H:%M:%S')}] [Mesin 1] Memindai {len(daftar_koin)} koin likuid...")
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            for sym in daftar_koin:
-                executor.submit(evaluasi_teknikal_satu_koin, sym, False)
-
-def jalankan_mesin_berita_global(paksa_test=False):
-    semua_berita = kumpulkan_semua_berita_global()
-    if not semua_berita:
-        return
-
-    fng = ambil_fear_and_greed()
-    items = semua_berita[:1] if paksa_test else semua_berita
-
-    for item in items:
-        if not paksa_test and item['id'] in berita_sudah_diproses:
-            continue
-        berita_sudah_diproses.add(item['id'])
-
-        konteks = (
-            f"Media: {item['sumber']}\n"
-            f"Judul: {item['judul']}\nLink: {item['link']}\nFear & Greed: {fng}"
-        )
-        hasil_ai = tanya_ai_multi_sumber(konteks)
-
-        if not hasil_ai.koin_terdampak:
-            if paksa_test:
-                hasil_ai.koin_terdampak = ["BTC"]
-            else:
+# ---------- Berita & AI ----------
+def kumpulkan_semua_berita_global():
+    kumpulan, judul_terlihat = [], set()
+    for media, url in SUMBER_RSS_BERITA.items():
+        try:
+            feed = feedparser.parse(url, agent=HTTP_HEADERS["User-Agent"])
+            if not feed.entries:
+                log.warning("RSS %s: 0 entri (bozo=%s)", media, feed.get('bozo'))
                 continue
+            for e in feed.entries[:6]:
+                judul = e.get('title', '')
+                if not judul or judul.lower() in judul_terlihat:
+                    continue
+                judul_terlihat.add(judul.lower())
+                link = e.get('link', '')
+                kumpulan.append({'id': link or judul, 'sumber': media, 'judul': judul, 'link': link})
+        except Exception as e:
+            log.warning("RSS %s error: %s", media, e)
+    return kumpulan
 
-        if not paksa_test and (-3 <= hasil_ai.skor_sentimen <= 3):
+
+def ambil_berita_global():
+    """Cache RSS supaya satu run tidak mengunduh feed berkali-kali."""
+    with _lock:
+        if time.time() - cache_berita_global['waktu'] < DURASI_CACHE_BERITA_DETIK and cache_berita_global['data']:
+            return cache_berita_global['data']
+        data = kumpulkan_semua_berita_global()
+        cache_berita_global.update({'waktu': time.time(), 'data': data})
+        return data
+
+
+def tanya_ai(konteks):
+    """Return AnalisisBeritaAI, atau None kalau gagal (sinyal lalu jalan tanpa AI, dan ditandai)."""
+    if ai_client is None:
+        log.error("GEMINI_API_KEY belum diset")
+        return None
+    system_prompt = (
+        "Anda adalah analis kuantitatif kripto untuk strategi scalping 5 menit.\n"
+        "Evaluasi berita dan Fear & Greed Index yang diberikan. Jangan mengarang berita.\n"
+        "Aturan:\n"
+        "1. Ekstrak ticker koin yang terdampak langsung (tanpa 'USDT').\n"
+        "2. Jika tidak ada berita yang relevan atau besar, beri skor 0 dan bahaya_lonjakan = False.\n"
+        "3. Jelaskan efek pasar dalam 2-3 kalimat secara objektif."
+    )
+    try:
+        response = ai_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=konteks,
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                response_mime_type="application/json",
+                response_schema=AnalisisBeritaAI,
+                temperature=0.1,
+            ),
+        )
+        return AnalisisBeritaAI.model_validate_json(response.text)
+    except Exception as e:
+        log.error("Gemini gagal (%s): %s", GEMINI_MODEL, e)
+        return None
+
+
+def analisis_ai_koin(koin, fng):
+    """Analisis AI untuk satu koin, di-cache DURASI_CACHE_AI_DETIK."""
+    with _lock:
+        cached = cache_ai_koin.get(koin)
+        if cached and time.time() - cached['waktu'] < DURASI_CACHE_AI_DETIK:
+            return cached['data']
+    berita = berita_untuk_koin(ambil_berita_global(), koin)[:4]
+    teks = "\n".join(f"[{b['sumber']}] {b['judul']} ({b['link']})" for b in berita) \
+        if berita else f"Tidak ada berita terbaru untuk {koin}."
+    hasil = tanya_ai(f"Koin: {koin}\nFear & Greed: {fng}\nBerita:\n{teks}")
+    if hasil is not None:  # jangan cache kegagalan
+        with _lock:
+            cache_ai_koin[koin] = {'waktu': time.time(), 'data': hasil}
+    return hasil
+
+
+def bangun_sinyal(symbol, jalur, arah, entry, tp, sl, teknikal, spread, funding, fng, ai):
+    if ai is not None:
+        judul, efek, sumber, skor = ai.judul_berita, ai.efek_pasar, ai.sumber_acuan, ai.skor_sentimen
+    else:
+        judul = "AI tidak tersedia, sinyal teknikal saja"
+        efek = "Analisis Gemini gagal untuk run ini. Sinyal hanya berdasarkan EMA, RSI, ADX, VWAP dan volume."
+        sumber, skor = "-", 0
+    return {
+        'simbol': symbol, 'jalur': jalur, 'rekomendasi': arah,
+        'entry': entry, 'tp': tp, 'sl': sl,
+        'rsi': teknikal['RSI_14'], 'adx': teknikal['ADX_14'], 'spread': spread,
+        'funding': funding, 'fng': fng, 'skor': skor,
+        'judul': judul, 'efek': efek, 'sumber': sumber,
+    }
+
+
+# ---------- Mesin 1: grafik ----------
+def proses_grafik(symbol, fng):
+    layak, spread = cek_spread_dan_likuiditas(symbol)
+    if not layak:
+        return False
+
+    df5 = hitung_indikator(symbol, "5m", ema_len=100)
+    df15 = hitung_indikator(symbol, "15m", ema_len=100)
+    c5, c15 = df5.iloc[-2], df15.iloc[-2]  # candle yang sudah tutup
+
+    if (c5['high'] - c5['low']) > 2.2 * c5['ATR_14'] or c5['ADX_14'] < 22:
+        return False
+
+    tren_naik = c15['close'] > c15['EMA_TREN']
+    tren_turun = c15['close'] < c15['EMA_TREN']
+    vol_aktif = c5['volume'] >= 1.3 * c5['VOL_MA_20']
+
+    if tren_naik and vol_aktif and c5['close'] > c5['VWAP'] and c5['close'] > c5['EMA_9'] and 45 <= c5['RSI_14'] <= 68:
+        arah = "LONG"
+    elif tren_turun and vol_aktif and c5['close'] < c5['VWAP'] and c5['close'] < c5['EMA_9'] and 32 <= c5['RSI_14'] <= 55:
+        arah = "SHORT"
+    else:
+        return False
+
+    entry = float(c5['close'])
+    tp, sl = hitung_level(entry, float(c5['ATR_14']), arah)
+    if not lolos_fee(entry, tp):
+        return False
+    if cek_cooldown_db(symbol, "GRAFIK"):
+        return False
+
+    koin = symbol.split('/')[0]
+    ai = analisis_ai_koin(koin, fng)
+    if ai is not None:
+        if ai.bahaya_lonjakan:
+            return False
+        if (arah == "LONG" and ai.skor_sentimen < -2) or (arah == "SHORT" and ai.skor_sentimen > 2):
+            return False
+
+    data = bangun_sinyal(symbol, "GRAFIK", arah, entry, tp, sl, c5, spread,
+                         ambil_funding_rate(symbol), fng, ai)
+    return simpan_sinyal(data)
+
+
+def proses_grafik_aman(symbol, fng):
+    try:
+        return proses_grafik(symbol, fng)
+    except Exception:
+        log.exception("Error grafik %s", symbol)
+        return False
+
+
+def scan_grafik(limit=SCAN_LIMIT):
+    daftar = ambil_semua_koin_likuid()[:limit]
+    log.info("Memindai %d koin likuid teratas", len(daftar))
+    fng = ambil_fear_and_greed()
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        hasil = list(ex.map(lambda s: proses_grafik_aman(s, fng), daftar))
+    return sum(1 for h in hasil if h)
+
+
+# ---------- Mesin 2: berita ----------
+def proses_berita_global():
+    berita = ambil_berita_global()
+    if not berita:
+        log.warning("Tidak ada berita dari RSS, mesin berita dilewati")
+        return 0
+    log.info("Berita baru terkumpul: %d", len(berita))
+    fng = ambil_fear_and_greed()
+    jumlah = 0
+
+    for item in berita:
+        with _lock:
+            if item['id'] in berita_sudah_diproses:
+                continue
+            berita_sudah_diproses.add(item['id'])
+
+        konteks = (f"Media: {item['sumber']}\nJudul: {item['judul']}\n"
+                   f"Link: {item['link']}\nFear & Greed: {fng}")
+        ai = tanya_ai(konteks)
+        if ai is None or not ai.koin_terdampak:
+            continue
+        if -3 <= ai.skor_sentimen <= 3:
             continue
 
-        arah = "LONG" if hasil_ai.skor_sentimen >= 0 else "SHORT"
-
-        for ticker in hasil_ai.koin_terdampak:
+        arah = "LONG" if ai.skor_sentimen > 0 else "SHORT"
+        for ticker in ai.koin_terdampak:
             symbol = f"{ticker.upper()}/USDT"
             if symbol not in exchange_spot.markets:
                 continue
-            if not paksa_test and not cek_cooldown_sinyal(symbol, "BERITA"):
-                continue
+            try:
+                if cek_cooldown_db(symbol, "BERITA"):
+                    continue
+                layak, spread = cek_spread_dan_likuiditas(symbol)
+                if not layak:
+                    continue
 
-            layak, spread = cek_spread_dan_likuiditas(symbol)
-            if not paksa_test and not layak:
-                continue
-
-            df5 = hitung_indikator(symbol, "5m", ema_len=100, limit=120)
-            last, prev = df5.iloc[-1], df5.iloc[-2]
-            funding = ambil_funding_rate(symbol)
-
-            if not paksa_test:
+                df5 = hitung_indikator(symbol, "5m", ema_len=100, limit=120)
+                last, prev = df5.iloc[-1], df5.iloc[-2]
                 if arah == "LONG" and last['RSI_14'] > 75:
                     continue
                 if arah == "SHORT" and last['RSI_14'] < 25:
                     continue
 
-            entry = last['close']
-            sl = entry - (SL_MULTIPLIER_ATR * prev['ATR_14']) if arah == "LONG" else entry + (SL_MULTIPLIER_ATR * prev['ATR_14'])
-            tp = entry + (TP_MULTIPLIER_ATR * prev['ATR_14']) if arah == "LONG" else entry - (TP_MULTIPLIER_ATR * prev['ATR_14'])
+                entry = float(last['close'])
+                tp, sl = hitung_level(entry, float(prev['ATR_14']), arah)
+                if not lolos_fee(entry, tp):
+                    continue
 
-            simpan_sinyal_ke_neon({
-                'simbol': symbol,
-                'jalur': 'BERITA',
-                'rekomendasi': arah,
-                'entry': entry,
-                'tp': tp,
-                'sl': sl,
-                'rsi': last['RSI_14'],
-                'adx': last['ADX_14'],
-                'spread': spread,
-                'funding': funding,
-                'fng': fng,
-                'skor': hasil_ai.skor_sentimen,
-                'judul': hasil_ai.judul_berita,
-                'efek': hasil_ai.efek_pasar,
-                'sumber': hasil_ai.sumber_acuan
-            })
+                data = {
+                    'simbol': symbol, 'jalur': 'BERITA', 'rekomendasi': arah,
+                    'entry': entry, 'tp': tp, 'sl': sl,
+                    'rsi': last['RSI_14'], 'adx': last['ADX_14'], 'spread': spread,
+                    'funding': ambil_funding_rate(symbol), 'fng': fng,
+                    'skor': ai.skor_sentimen, 'judul': ai.judul_berita,
+                    'efek': ai.efek_pasar, 'sumber': ai.sumber_acuan,
+                }
+                if simpan_sinyal(data):
+                    jumlah += 1
+            except Exception:
+                log.exception("Error berita %s", symbol)
+    return jumlah
 
-def loop_mesin_berita():
-    while True:
-        print(f"[{time.strftime('%H:%M:%S')}] [Mesin 2] Memindai CoinDesk, Cointelegraph, Decrypt, The Block & CryptoPanic...")
-        jalankan_mesin_berita_global(paksa_test=False)
-        time.sleep(120)
 
-from http.server import BaseHTTPRequestHandler  
+# ---------- Entry point ----------
+def jalankan_scan(limit=SCAN_LIMIT):
+    exchange_spot.load_markets()
+    exchange_futures.load_markets()
+    grafik = scan_grafik(limit)
+    berita = proses_berita_global()
+    return grafik, berita
+
 
 class handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
-            exchange_spot.load_markets()
-            exchange_futures.load_markets()
-
-            # Pindai 6 koin paling likuid & 5 sumber berita global secara real-time
-            daftar_koin = ambil_semua_koin_likuid()[:6]
-            with ThreadPoolExecutor(max_workers=6) as executor:
-                for sym in daftar_koin:
-                    executor.submit(evaluasi_teknikal_satu_koin, sym, False)
-
-            jalankan_mesin_berita_global(paksa_test=False)
-
+            # Vercel punya batas waktu pendek: pindai 6 koin teratas saja.
+            grafik, berita = jalankan_scan(limit=6)
             self.send_response(200)
             self.send_header('Content-type', 'text/plain; charset=utf-8')
             self.end_headers()
-            self.wfile.write("Scan AI Scalping 5m Sukses!".encode('utf-8'))
+            self.wfile.write(f"Scan selesai. Grafik: {grafik}, Berita: {berita}".encode('utf-8'))
         except Exception as e:
+            log.exception("Scan gagal")
             self.send_response(500)
             self.send_header('Content-type', 'text/plain; charset=utf-8')
             self.end_headers()
-            self.wfile.write(f"Error: {str(e)}".encode('utf-8'))
+            self.wfile.write(f"Error: {e}".encode('utf-8'))
 
 
 if __name__ == "__main__":
-    # Dipanggil oleh GitHub Actions setiap 5 menit: satu kali scan, lalu selesai.
-    print(f"[{time.strftime('%H:%M:%S')}] Mulai scan AI Scalping 5m")
-    exchange_spot.load_markets()
-    exchange_futures.load_markets()
-    daftar_koin = ambil_semua_koin_likuid()
-    print(f"Memindai {len(daftar_koin)} koin likuid")
-    with ThreadPoolExecutor(max_workers=6) as executor:
-        for sym in daftar_koin:
-            executor.submit(evaluasi_teknikal_satu_koin, sym, False)
-    jalankan_mesin_berita_global(paksa_test=False)
-    print(f"[{time.strftime('%H:%M:%S')}] Scan selesai")
+    mulai = time.time()
+    log.info("Mulai scan AI Scalping 5m (limit=%d)", SCAN_LIMIT)
+    grafik, berita = jalankan_scan(SCAN_LIMIT)
+    log.info("Selesai dalam %.1fs. Sinyal grafik: %d, berita: %d", time.time() - mulai, grafik, berita)
